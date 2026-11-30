@@ -17,6 +17,7 @@
 #include "HttpConst.h"
 #include "HttpSession.h"
 #include "HttpFileManager.h"
+#include "HlsPlaybackAuth.h"
 #include "Common/MultiMediaSourceMuxer.h"
 
 using namespace std;
@@ -54,6 +55,8 @@ struct HttpCookieAttachment {
     string _err_msg;
     // hls文件根目录
     string _hls_root_path;
+    string _playback_query;
+    string _vhost;
     // hls直播时的其他一些信息，主要用于播放器个数计数以及流量计数  [AUTO-TRANSLATED:790de53a]
     // Other information during hls live broadcast, mainly used for player count and traffic count
     HlsCookieData::Ptr _hls_data;
@@ -322,7 +325,8 @@ static bool emitHlsPlayed(const Parser &parser, const MediaInfo &media_info, con
 }
 
 static std::string getUidFromParams(const string &params) {
-    return params;
+    auto auth = hlsPlaybackTokenQuery(params);
+    return auth.empty() ? params : auth;
 }
 
 /**
@@ -345,12 +349,24 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
                           const function<void(const string &err_msg, const HttpServerCookie::Ptr &cookie)> &callback) {
     // 获取用户唯一id  [AUTO-TRANSLATED:5b1cf4bf]
     // Get the user's unique id
-    auto uid = getUidFromParams(parser.params());
+    string uid;
+    string playback_query;
+    try {
+        playback_query = hlsPlaybackTokenQuery(parser.params());
+        uid = getUidFromParams(parser.params());
+    } catch (const std::invalid_argument &) {
+        callback("Invalid playback authorization.", nullptr);
+        return;
+    }
     auto path = parser.url();
 
     // 先根据http头中的cookie字段获取cookie  [AUTO-TRANSLATED:155cf682]
     // First get the cookie according to the cookie field in the http header
     HttpServerCookie::Ptr cookie = HttpCookieManager::Instance().getCookie(kCookieName, parser.getHeader());
+    // An explicit playback token must never inherit a different viewer's browser cookie.
+    if (cookie && !playback_query.empty() && cookie->getUid() != uid) {
+        cookie.reset();
+    }
     // 是否需要更新cookie  [AUTO-TRANSLATED:b95121d5]
     // Whether to update the cookie
     bool update_cookie = false;
@@ -363,6 +379,17 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
 
     if (cookie) {
         auto& attach = cookie->getAttach<HttpCookieAttachment>();
+        if (!attach._playback_query.empty()) {
+            if (attach._vhost != media_info.vhost || !hlsPlaybackPathInScope(path, attach._path)) {
+                callback("Playback authorization does not cover this resource.", nullptr);
+                return;
+            }
+            if (attach._find_src && !attach._hls_data->getMediaSource()) {
+                HttpCookieManager::Instance().delCookie(cookie);
+                callback("Playback session has ended.", nullptr);
+                return;
+            }
+        }
         if (path.find(attach._path) == 0) {
             // 上次cookie是限定本目录  [AUTO-TRANSLATED:a5c40abf]
             // The last cookie is limited to this directory
@@ -425,6 +452,8 @@ static void canAccessPath(Session &sender, const Parser &parser, const MediaInfo
             // Record whether access is allowed
             attach->_err_msg = err_msg;
             if (is_hls) {
+                attach->_playback_query = hlsPlaybackTokenQuery(media_info.params);
+                attach->_vhost = media_info.vhost;
                 // hls相关信息  [AUTO-TRANSLATED:37893a71]
                 // hls related information
                 attach->_hls_data = std::make_shared<HlsCookieData>(media_info, strong_session);
@@ -560,6 +589,22 @@ static void accessFile(Session &sender, const Parser &parser, const MediaInfo &m
                 if (suffix != "" && end_with(file_path, suffix)) {
                     is_forbid_cache = true;
                     break;
+                }
+            }
+            // Rewrite a private response, never the shared index file/media-source buffer.
+            // This covers in-memory, disk fallback, asynchronous and child m3u8 responses.
+            if (cookie && end_with(file_path, ".m3u8")) {
+                auto &attach = cookie->getAttach<HttpCookieAttachment>();
+                if (!attach._playback_query.empty() && (!file_content.empty() || File::fileExist(file_path))) {
+                    auto params = attach._playback_query;
+                    if (attach._vhost != DEFAULT_VHOST) {
+                        params += "&vhost=" + strCoding::UrlEncodeComponent(attach._vhost);
+                    }
+                    auto content = rewriteHlsPlaybackPlaylist(file_content.empty() ? File::loadFile(file_path) : file_content,
+                                                             parser.url(), params, attach._path);
+                    httpHeader["Cache-Control"] = "private, no-store";
+                    invoker.responseFile(parser.getHeader(), httpHeader, content, false, false);
+                    return;
                 }
             }
             invoker.responseFile(parser.getHeader(), httpHeader, file_content.empty() ? file_path : file_content, !is_hls && !is_forbid_cache, file_content.empty());
